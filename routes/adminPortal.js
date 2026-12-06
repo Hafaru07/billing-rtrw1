@@ -6348,16 +6348,18 @@ router.post('/whatsapp/broadcast', requireAdminSession, restrictToAdmin, express
     if (!message) throw new Error('Pesan tidak boleh kosong');
     
     // Smart Rate Limit Settings
-    const baseDelayMs = (parseInt(customDelay) || getSetting('whatsapp_broadcast_delay', 5)) * 1000; // Default 5 detik
-    const batchSize = parseInt(customBatchSize) || 15; // Default 15 pesan per batch (lebih aman)
+    const requestedDelay = Number(customDelay);
+    const savedDelay = Number(getSetting('whatsapp_broadcast_delay', 5));
+    const delaySeconds = Number.isInteger(requestedDelay) && requestedDelay >= 1 && requestedDelay <= 60
+      ? requestedDelay
+      : Number.isInteger(savedDelay) && savedDelay >= 1 && savedDelay <= 60 ? savedDelay : 5;
+    const baseDelayMs = delaySeconds * 1000;
+    const batchSize = Math.min(Math.max(parseInt(customBatchSize, 10) || 15, 1), 100);
     const batchPauseMs = 120000; // Pause 2 menit setelah setiap batch (lebih aman)
-    const hourlyLimit = parseInt(customHourlyLimit) || 80; // Default 80 pesan per jam (lebih aman)
+    const hourlyLimit = Math.min(Math.max(parseInt(customHourlyLimit, 10) || 80, 1), 500);
     
-    if (customDelay) {
-      const v = parseInt(customDelay);
-      if (Number.isFinite(v) && v >= 1 && v <= 60) {
-        saveSettings({ whatsapp_broadcast_delay: v });
-      }
+    if (customDelay !== undefined && Number.isInteger(requestedDelay) && requestedDelay >= 1 && requestedDelay <= 60) {
+      saveSettings({ whatsapp_broadcast_delay: requestedDelay });
     }
 
     if (global.broadcastStatus.active) {
@@ -6456,7 +6458,8 @@ router.post('/whatsapp/broadcast', requireAdminSession, restrictToAdmin, express
             formattedMsg = parseSpintax(formattedMsg);
             formattedMsg = addMessageVariation(formattedMsg, i);
 
-            await waSvc.sendWhatsAppMessage(cust.phone, formattedMsg);
+            const sent = await waSvc.sendWhatsAppMessage(cust.phone, formattedMsg);
+            if (!sent) throw new Error('Gateway WhatsApp tidak mengonfirmasi pengiriman');
             global.broadcastStatus.sent++;
             messagesInCurrentHour++;
             global.broadcastStatus.messagesPerHour = messagesInCurrentHour;
@@ -6531,8 +6534,8 @@ router.post('/whatsapp/auto-billing', requireAdminSession, express.urlencoded({ 
     // Rentang jeda antar pesan (detik). Dijaga agar min <= max dan tidak terlalu cepat.
     let dMin = parseInt((req.body && req.body.delay_min) || 45, 10);
     let dMax = parseInt((req.body && req.body.delay_max) || 100, 10);
-    if (!Number.isFinite(dMin) || dMin < 5) dMin = 45;
-    if (!Number.isFinite(dMax) || dMax > 600) dMax = 100;
+    if (!Number.isFinite(dMin) || dMin < 5 || dMin > 600) dMin = 45;
+    if (!Number.isFinite(dMax) || dMax < 5 || dMax > 600) dMax = 100;
     if (dMax < dMin) { const t = dMin; dMin = dMax; dMax = t; }
     next.whatsapp_delay_min = dMin;
     next.whatsapp_delay_max = dMax;

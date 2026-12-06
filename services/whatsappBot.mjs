@@ -4,7 +4,9 @@ import path from 'path';
 import fs from 'fs';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
-import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers } from '@whiskeysockets/baileys';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, Browsers } from '@whiskeysockets/baileys';
+import { sendConfirmedMessage } from './baileysSend.mjs';
+import { normalizeKey, phoneFromMessageKey } from './waMessageKey.mjs';
 
 const require = createRequire(import.meta.url);
 const QRCodeNode = require('qrcode');
@@ -64,7 +66,7 @@ class MultiLayerMessageStore {
   }
 
   cache(key, message) {
-    if (!key || !key.id || !message) return;
+    if (!key || !key.id || key.fromMe !== true || !message) return;
     const msgId = String(key.id);
     const remote = String(key.remoteJid || '');
     const combinedKey = `${remote}:${msgId}`;
@@ -82,7 +84,7 @@ class MultiLayerMessageStore {
   }
 
   async get(key) {
-    if (!key || !key.id) return undefined;
+    if (!key || !key.id || key.fromMe !== true) return undefined;
     const msgId = String(key.id);
     const remote = String(key.remoteJid || '');
     const combinedKey = `${remote}:${msgId}`;
@@ -102,7 +104,7 @@ class MultiLayerMessageStore {
 
     // Database Fallback dari wa_chat_messages
     try {
-      const row = db.prepare('SELECT message_text FROM wa_chat_messages WHERE meta_message_id = ? LIMIT 1').get(msgId);
+      const row = db.prepare("SELECT message_text FROM wa_chat_messages WHERE gateway='baileys' AND direction='outbound' AND meta_message_id = ? LIMIT 1").get(msgId);
       if (row && row.message_text) {
         return { conversation: row.message_text };
       }
@@ -115,6 +117,10 @@ class MultiLayerMessageStore {
 const messageStore = new MultiLayerMessageStore(5000);
 function cacheSentMessage(key, message) {
   messageStore.cache(key, message);
+}
+
+async function sendBaileysMessage(sock, jid, content) {
+  return sendConfirmedMessage(sock, jid, content, cacheSentMessage);
 }
 
 /**
@@ -248,53 +254,18 @@ export function loadAuthLidReverseMap(authFolder) {
 }
 
 function getPhoneFromKey(key) {
-  if (!key) return null;
-  const remoteJid = key.remoteJid || key;
-  if (!remoteJid || typeof remoteJid !== 'string') return null;
-
-  // 1. Check senderPn jika ada
-  if (key.senderPn && key.senderPn.endsWith('@s.whatsapp.net')) {
-    let p = key.senderPn.split('@')[0].replace(/\D/g, '');
-    if (p.startsWith('0')) p = '62' + p.slice(1);
-    else if (p.startsWith('8')) p = '62' + p;
-    else if (!p.startsWith('62')) p = '62' + p;
-    return p;
-  }
-
-  // 2. Check jika remoteJid atau senderLid adalah @lid
-  if (remoteJid.endsWith('@lid') || (key.senderLid && key.senderLid.endsWith('@lid'))) {
-    const lidJid = remoteJid.endsWith('@lid') ? remoteJid : key.senderLid;
+  return phoneFromMessageKey(key, (lidJid) => {
     const lidUser = lidJid.split('@')[0];
-
-    // Cek authLidReverse
     const fromAuth = authLidReverse.get(lidJid) || authLidReverse.get(lidUser);
     if (fromAuth) return fromAuth;
-
-    // Cek lidStore
     try {
       const lidStore = getDefaultLidStore();
       if (lidStore) {
-        const mapped = lidStore.get(lidJid) || lidStore.get(lidUser);
-        if (mapped) {
-          let p = String(mapped).replace(/\D/g, '');
-          if (p.startsWith('0')) p = '62' + p.slice(1);
-          else if (p.startsWith('8')) p = '62' + p;
-          else if (!p.startsWith('62')) p = '62' + p;
-          return p;
-        }
+        return lidStore.get(lidJid) || lidStore.get(lidUser);
       }
     } catch (_) {}
-  }
-
-  // 3. Extract phone number dari JID standar
-  const [user, host] = remoteJid.split('@');
-  if (!user || !host) return null;
-
-  const phone = user.replace(/\D/g, '');
-  if (!phone) return null;
-  if (phone.startsWith('0')) return '62' + phone.slice(1);
-  if (phone.startsWith('8')) return '62' + phone;
-  return phone;
+    return null;
+  });
 }
 
 function waBrand() {
@@ -327,16 +298,6 @@ function getMessageText(m) {
   if (msg.conversation) return msg.conversation;
   if (msg.extendedTextMessage?.text) return msg.extendedTextMessage.text;
   return '';
-}
-
-/** Field tambahan Baileys 6.7: senderPn = JID nomor, senderLid = JID @lid */
-function normalizeKey(key) {
-  if (!key) return {};
-  return {
-    remoteJid: key.remoteJid,
-    senderPn: key.senderPn || null,
-    senderLid: key.senderLid || null
-  };
 }
 
 async function resolveCustomerTag(key, lidStore) {
@@ -858,10 +819,7 @@ async function notifyCustomer(sock, lidStore, tag, message) {
 
     if (targetJid) {
       logger.info(`[WA notifyCustomer] Mengirim pesan ke JID target: ${targetJid}`);
-      const res = await sock.sendMessage(targetJid, { text });
-      if (res && res.key && res.message) {
-        cacheSentMessage(res.key, res.message);
-      }
+      await sendBaileysMessage(sock, targetJid, { text });
       logger.info(`[WA notifyCustomer] Pesan berhasil dikirim ke JID target: ${targetJid}`);
       return true;
     }
@@ -1011,6 +969,15 @@ let currentSock = null;
 let qrShownSinceStart = false;
 let notifiedAdminForQr = false;
 let isStarting = false;
+let reconnectTimer = null;
+
+function scheduleWhatsAppStart(delayMs) {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startWhatsAppBot().catch((error) => logger.error('WhatsApp: Reconnect gagal:', error));
+  }, delayMs);
+}
 
 export function isBotRunning() {
   return !!currentSock;
@@ -1100,8 +1067,8 @@ export async function sendMonitoringAlert(message, priority = 'medium') {
     // sebagai blast. Penerima pertama tetap langsung dikirimi.
     let jedaMin = Number(getSetting('whatsapp_alert_delay_min', 8) || 8);
     let jedaMax = Number(getSetting('whatsapp_alert_delay_max', 20) || 20);
-    if (!Number.isFinite(jedaMin) || jedaMin < 1) jedaMin = 8;
-    if (!Number.isFinite(jedaMax) || jedaMax < jedaMin) jedaMax = Math.max(jedaMin, 20);
+    if (!Number.isFinite(jedaMin) || jedaMin < 1 || jedaMin > 600) jedaMin = 8;
+    if (!Number.isFinite(jedaMax) || jedaMax < jedaMin || jedaMax > 600) jedaMax = Math.max(jedaMin, 20);
 
     const results = [];
     for (let i = 0; i < recipients.length; i++) {
@@ -1120,10 +1087,7 @@ export async function sendMonitoringAlert(message, priority = 'medium') {
             throw new Error(`Gagal mengirim alert via ${gatewayType}`);
           }
         } else {
-          const res = await currentSock.sendMessage(jid, { text: formattedMessage });
-          if (res && res.key && res.message) {
-            cacheSentMessage(res.key, res.message);
-          }
+          await sendBaileysMessage(currentSock, jid, { text: formattedMessage });
           results.push({ jid, success: true });
           logger.info(`[WhatsApp] Alert monitoring terkirim ke ${jid}`);
         }
@@ -1222,11 +1186,8 @@ export async function sendWA(to, text, options = {}) {
     const jid = digits + '@s.whatsapp.net';
     logger.info(`[WA sendWA] Mengirim ke JID: ${jid}`);
 
-    const result = await currentSock.sendMessage(jid, { text: finalText });
-    if (result && result.key && result.message) {
-      cacheSentMessage(result.key, result.message);
-    }
-    logger.info(`[WA sendWA] sendMessage sukses ke ${jid} (ID: ${result?.key?.id || 'ok'})`);
+    const result = await sendBaileysMessage(currentSock, jid, { text: finalText });
+    logger.info(`[WA sendWA] sendMessage sukses ke ${jid} (ID: ${result.key.id})`);
     return true;
   } catch (e) {
     logger.error('[WA sendWA] Gagal kirim WA:', e.message);
@@ -1279,10 +1240,7 @@ export async function sendWAImage(to, imageBuffer, caption = '', options = {}) {
     const img = Buffer.isBuffer(imageBuffer) ? imageBuffer : Buffer.from(imageBuffer || []);
     if (!img.length) return false;
 
-    const result = await currentSock.sendMessage(jid, { image: img, caption: String(finalCaption || '') });
-    if (result && result.key && result.message) {
-      cacheSentMessage(result.key, result.message);
-    }
+    await sendBaileysMessage(currentSock, jid, { image: img, caption: String(finalCaption || '') });
     return true;
   } catch (e) {
     logger.error('Gagal kirim WA image:', e.message);
@@ -1335,15 +1293,12 @@ export async function sendWADocument(to, documentBuffer, filename = 'Invoice.pdf
     const doc = Buffer.isBuffer(documentBuffer) ? documentBuffer : Buffer.from(documentBuffer || []);
     if (!doc.length) return false;
 
-    const result = await currentSock.sendMessage(jid, {
+    await sendBaileysMessage(currentSock, jid, {
       document: doc,
       mimetype: mimetype || 'application/pdf',
       fileName: filename || 'Document.pdf',
       caption: String(finalCaption || '')
     });
-    if (result && result.key && result.message) {
-      cacheSentMessage(result.key, result.message);
-    }
     return true;
   } catch (e) {
     logger.error('Gagal kirim WA document:', e.message);
@@ -1353,17 +1308,21 @@ export async function sendWADocument(to, documentBuffer, filename = 'Invoice.pdf
 
 export async function restartWhatsAppBot() {
   logger.info('WhatsApp: Memulai ulang bot...');
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   if (currentSock) {
     try {
+      currentSock.ev.removeAllListeners();
       currentSock.end();
     } catch (e) {
       logger.error('WhatsApp: Gagal menghentikan socket lama:', e.message);
     }
+    currentSock = null;
   }
-  // Beri jeda sedikit agar socket lama benar-benar tertutup
-  setTimeout(() => {
-    startWhatsAppBot();
-  }, 1000);
+  whatsappStatus.connection = 'connecting';
+  scheduleWhatsAppStart(1000);
 }
 
 let defaultLidStore = null;
@@ -1409,6 +1368,7 @@ export async function processIncomingCommand({
 
   const currentLidStore = lidStore || getDefaultLidStore();
   const currentSockInstance = sock || currentSock;
+  const senderIdentity = phone || msgKey.remoteJid || null;
 
   logger.info(`[WA] Pesan masuk dari ${(msgKey.remoteJid || phone)}: "${text}"`);
   const adminSet = loadWhatsappAdminSet(currentLidStore);
@@ -1420,26 +1380,26 @@ export async function processIncomingCommand({
 
         // Rate Limiting Check
         /* phone already defined */
-        if (phone) {
+        if (senderIdentity) {
           // Cek command cooldown (2 detik)
-          const cooldownCheck = checkCommandCooldown(phone);
+          const cooldownCheck = checkCommandCooldown(senderIdentity);
           if (!cooldownCheck.allowed) {
             await reply(`⏳ Mohon tunggu *${cooldownCheck.waitTime} detik* sebelum mengirim perintah lagi.`);
-            logger.warn(`[WhatsApp Bot] Rate limit cooldown triggered for ${phone}`);
+            logger.warn(`[WhatsApp Bot] Rate limit cooldown triggered for ${senderIdentity}`);
             return true;
           }
 
           // Cek rate limit per menit (10 perintah)
-          const rateLimitCheck = checkRateLimit(phone);
+          const rateLimitCheck = checkRateLimit(senderIdentity);
           if (!rateLimitCheck.allowed) {
             await reply(`⚠️ Anda telah mencapai batas perintah. Tunggu *${rateLimitCheck.waitTime} detik* sebelum mencoba lagi.`);
-            logger.warn(`[WhatsApp Bot] Rate limit exceeded for ${phone}`);
+            logger.warn(`[WhatsApp Bot] Rate limit exceeded for ${senderIdentity}`);
             return true;
           }
 
           // Log rate limit info
           if (rateLimitCheck.remaining <= 3) {
-            logger.info(`[WhatsApp Bot] Rate limit warning for ${phone}: ${rateLimitCheck.remaining} commands remaining`);
+            logger.info(`[WhatsApp Bot] Rate limit warning for ${senderIdentity}: ${rateLimitCheck.remaining} commands remaining`);
           }
         }
 
@@ -2476,6 +2436,10 @@ export async function startWhatsAppBot() {
   }
   isStarting = true;
   try {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
     if (currentSock) {
       try {
         logger.info('WhatsApp: Menutup koneksi socket lama yang masih aktif sebelum reconnect...');
@@ -2494,18 +2458,7 @@ export async function startWhatsAppBot() {
     const { state, saveCreds } = await useMultiFileAuthState(authFolder);
     loadAuthLidReverseMap(authFolder);
 
-    let version = [2, 3000, 1043857760]; // Fallback version terbaru
-    try {
-      const latest = await fetchLatestBaileysVersion();
-      if (latest && latest.version) {
-        version = latest.version;
-      }
-    } catch (err) {
-      logger.warn(`WhatsApp: Gagal mengambil versi terbaru Baileys: ${err.message}. Menggunakan fallback.`);
-    }
-
     const sock = makeWASocket({
-      version,
       auth: state,
       browser: Browsers.ubuntu('Chrome'),
       syncFullHistory: false,
@@ -2553,8 +2506,8 @@ export async function startWhatsAppBot() {
     currentSock = sock;
 
     sock.ev.on('creds.update', () => {
-      saveCreds();
-      loadAuthLidReverseMap(authFolder);
+      saveCreds()
+        .catch((error) => logger.error('WhatsApp: Gagal menyimpan sesi:', error));
     });
 
     // Merekam pemetaan nomor HP dari kontak (LID Mapping real-time)
@@ -2587,6 +2540,7 @@ export async function startWhatsAppBot() {
     });
 
     sock.ev.on('connection.update', (update) => {
+      if (sock !== currentSock) return;
       const { connection, lastDisconnect, qr } = update;
       whatsappStatus.lastUpdate = getCurrentDateInTimezone();
 
@@ -2634,7 +2588,7 @@ export async function startWhatsAppBot() {
         );
         if (shouldReconnect) {
           const delay = code === DisconnectReason.restartRequired ? 500 : 3000;
-          setTimeout(() => startWhatsAppBot(), delay);
+          scheduleWhatsAppStart(delay);
         }
       } else if (connection === 'open') {
         whatsappStatus.qr = null;
@@ -2653,8 +2607,9 @@ export async function startWhatsAppBot() {
                 const formatted = digits.startsWith('0') ? '62' + digits.slice(1) : digits.startsWith('62') ? digits : '62' + digits;
                 const jid = `${formatted}@s.whatsapp.net`;
                 const waCheck = await sock.onWhatsApp(jid).catch(() => []);
-                if (waCheck && waCheck.length > 0 && waCheck[0].exists && waCheck[0].lid) {
-                  const lidJid = waCheck[0].lid;
+                if (waCheck?.[0]?.exists) {
+                  const lidJid = await sock.signalRepository.lidMapping.getLIDForPN(jid).catch(() => null);
+                  if (!lidJid) continue;
                   const lidUser = lidJid.split('@')[0];
                   lidStore.set(lidJid, formatted);
                   lidStore.set(lidUser, formatted);
@@ -2684,9 +2639,9 @@ export async function startWhatsAppBot() {
             const msg = waWrap('🤖 *WHATSAPP BOT AKTIF*', body);
             for (const digits of toList) {
               const jid = `${digits}@s.whatsapp.net`;
-              sock.sendMessage(jid, { text: msg }).then(res => {
-                if (res && res.key && res.message) cacheSentMessage(res.key, res.message);
-              }).catch(() => { });
+              sendBaileysMessage(sock, jid, { text: msg }).catch((error) => {
+                logger.warn(`[WA] Notifikasi koneksi ke admin ${jid} gagal: ${error.message}`);
+              });
             }
           }
           qrShownSinceStart = false;
@@ -2698,7 +2653,7 @@ export async function startWhatsAppBot() {
       if (type !== 'notify') return;
       for (const m of messages) {
         try {
-          if (m.key && m.message) {
+          if (m.key?.fromMe && m.message) {
             cacheSentMessage(m.key, m.message);
           }
           const selfPn = sock.user && sock.user.id ? sock.user.id.split(':')[0].split('@')[0] : null;
@@ -2712,17 +2667,18 @@ export async function startWhatsAppBot() {
           const remote = m.key.remoteJid;
           if (!remote || remote.endsWith('@g.us')) continue;
 
-          const phone = getPhoneFromKey(m.key);
+          let phone = getPhoneFromKey(m.key);
+          if (!phone && remote.endsWith('@lid')) {
+            const pnJid = await sock.signalRepository.lidMapping.getPNForLID(remote).catch(() => null);
+            phone = pnJid ? getPhoneFromKey({ remoteJid: pnJid }) : null;
+          }
           const targetJid = (phone && phone.length >= 8) ? `${phone}@s.whatsapp.net` : remote;
 
           // Pengiriman balasan langsung tanpa quote untuk mencegah isu "Menunggu pesan ini"
           const reply = async (msg) => {
             logger.info(`[WA reply] Menyiapkan balasan ke ${targetJid} (dari ${remote}): "${msg.substring(0, 60)}..."`);
             try {
-              const result = await sock.sendMessage(targetJid, { text: waAutoWrap(msg) });
-              if (result && result.key && result.message) {
-                cacheSentMessage(result.key, result.message);
-              }
+              await sendBaileysMessage(sock, targetJid, { text: waAutoWrap(msg) });
               logger.info(`[WA reply] Balasan berhasil dikirim ke JID: ${targetJid}`);
             } catch (sendErr) {
               logger.error('[WA reply] Gagal mengirim balasan: ' + sendErr.message);

@@ -142,8 +142,8 @@ function formatHMinus(days) {
 function getDynamicDelayMs() {
   let min = Number(getSetting('whatsapp_delay_min', 45) || 45);
   let max = Number(getSetting('whatsapp_delay_max', 100) || 100);
-  if (!Number.isFinite(min) || min < 5) min = 45;
-  if (!Number.isFinite(max) || max < min) max = Math.max(min, 100);
+  if (!Number.isFinite(min) || min < 5 || min > 600) min = 45;
+  if (!Number.isFinite(max) || max < min || max > 600) max = Math.max(min, 100);
   const detik = Math.floor(Math.random() * (max - min + 1)) + min;
   return detik * 1000;
 }
@@ -338,7 +338,6 @@ function startCronJobs() {
     };
 
     const loginLink = `${resolveBaseUrl()}/customer/signin`;
-    const baseDelayMs = (Number(getSetting('whatsapp_broadcast_delay', 5) || 5) * 1000); // Default 5 detik
     const batchSize = 15; // 15 pesan per batch (dari 20)
     const batchPauseMs = 120000; // Pause 2 menit setelah batch (dari 1 menit)
 
@@ -575,8 +574,7 @@ function startCronJobs() {
           // Add subtle variation untuk menghindari spam detection
           formattedMsg = addMessageVariation(formattedMsg, i);
 
-          await waSvc.sendWhatsAppMessage(c.phone, formattedMsg);
-          const ok = true;
+          const ok = await waSvc.sendWhatsAppMessage(c.phone, formattedMsg);
           if (ok) {
             sent++;
             targetCount++;
